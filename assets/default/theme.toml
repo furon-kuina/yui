@@ -1,0 +1,20 @@
+[theme]
+name = "default"
+author = "yui contributors"
+version = "0.1.0"
+size = 128
+
+[animations.idle]
+file = "idle.png"
+
+[animations.thinking]
+file = "thinking.png"
+
+[animations.working]
+file = "working.png"
+
+[animations.waiting]
+file = "waiting.png"
+
+[animations.completed]
+file = "completed.png"
