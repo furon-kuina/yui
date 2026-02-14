@@ -1,3 +1,7 @@
+#[cfg(feature = "wayland")]
+mod wayland;
+mod x11;
+
 use crate::behavior::walk::{PhysicsMode, WalkState};
 use crate::config::Config;
 use crate::ipc::protocol::IpcEvent;
@@ -8,161 +12,95 @@ use iced::alignment;
 use iced::mouse;
 use iced::time::{self, Instant};
 use iced::widget::canvas::{self, Cache, Geometry, Path};
-use iced::widget::{canvas as canvas_widget, column, container, image};
-use iced::{Color, Element, Point, Rectangle, Renderer, Size, Subscription, Task, Theme};
+use iced::widget::{canvas as canvas_widget, image, Space};
+use iced::{Color, Element, Point, Rectangle, Renderer, Subscription, Theme};
 use iced::window;
 
 use std::sync::OnceLock;
 use std::time::Duration;
 
-const TICK_MS: u64 = 33; // ~30 FPS
-const WINDOW_PADDING: f32 = 64.0;
-const BUBBLE_HEIGHT: f32 = 80.0;
+pub(crate) const TICK_MS: u64 = 33; // ~30 FPS
+pub(crate) const WINDOW_PADDING: f32 = 64.0;
+pub(crate) const BUBBLE_HEIGHT: f32 = 80.0;
 
 // Global config for boot function (iced requires Fn() boot)
 static APP_CONFIG: OnceLock<Config> = OnceLock::new();
 
-pub fn run(config: Config) -> iced::Result {
-    let char_size = config.character.size;
-    let window_width = char_size + WINDOW_PADDING * 2.0;
-    let window_height = char_size + BUBBLE_HEIGHT + WINDOW_PADDING;
-
-    APP_CONFIG.set(config).ok();
-
-    iced::application(boot, YuiApp::update, YuiApp::view)
-        .title("yui")
-        .subscription(YuiApp::subscription)
-        .theme(app_theme)
-        .style(app_style)
-        .window(window::Settings {
-            size: Size::new(window_width, window_height),
-            transparent: true,
-            decorations: false,
-            level: window::Level::AlwaysOnTop,
-            resizable: false,
-            ..Default::default()
-        })
-        .run()
-}
-
-fn app_theme(_app: &YuiApp) -> Theme {
-    Theme::Dark
-}
-
-fn app_style(_app: &YuiApp, _theme: &Theme) -> iced::theme::Style {
-    iced::theme::Style {
-        background_color: Color::TRANSPARENT,
-        text_color: Color::WHITE,
+pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "wayland")]
+    {
+        if std::env::var("WAYLAND_DISPLAY").is_ok() {
+            tracing::info!("Wayland detected, using layer-shell backend");
+            return wayland::run(config).map_err(Into::into);
+        }
     }
-}
 
-fn boot() -> (YuiApp, Task<Message>) {
-    let config = APP_CONFIG.get().cloned().unwrap_or_default();
-    let char_size = config.character.size;
-    let physics = PhysicsMode::from_str(&config.behavior.physics);
-
-    let walk = WalkState::new(
-        config.general.screen_width,
-        config.general.screen_height,
-        char_size,
-        config.behavior.walk_speed,
-        physics,
-        config.behavior.idle_pause_chance,
-    );
-
-    let theme_engine = ThemeEngine::new(&config.theme_dir());
-
-    let app = YuiApp {
-        config,
-        state_manager: StateManager::new(),
-        walk,
-        theme_engine,
-        bubble: None,
-        bubble_cache: Cache::new(),
-        last_tick: Instant::now(),
-        window_id: None,
-    };
-
-    // Get the main window ID so we can move it and enable passthrough
-    let init_task = window::oldest().map(Message::WindowId);
-
-    (app, init_task)
+    tracing::info!("Using X11 backend");
+    x11::run(config).map_err(Into::into)
 }
 
 pub struct YuiApp {
-    config: Config,
-    state_manager: StateManager,
-    walk: WalkState,
-    theme_engine: ThemeEngine,
-    bubble: Option<BubbleState>,
-    bubble_cache: Cache,
-    last_tick: Instant,
-    window_id: Option<window::Id>,
+    pub(crate) config: Config,
+    pub(crate) state_manager: StateManager,
+    pub(crate) walk: WalkState,
+    pub(crate) theme_engine: ThemeEngine,
+    pub(crate) bubble: Option<BubbleState>,
+    pub(crate) bubble_cache: Cache,
+    pub(crate) last_tick: Instant,
+    pub(crate) window_id: Option<window::Id>,
 }
 
-struct BubbleState {
-    message: String,
-    remaining: f32,
-}
-
-#[derive(Debug, Clone)]
-pub enum Message {
-    Tick(Instant),
-    IpcEvent(IpcEvent),
-    WindowId(Option<window::Id>),
+pub(crate) struct BubbleState {
+    pub(crate) message: String,
+    pub(crate) remaining: f32,
 }
 
 impl YuiApp {
-    fn update(&mut self, message: Message) -> Task<Message> {
-        match message {
-            Message::WindowId(id) => {
-                self.window_id = id;
-                if let Some(id) = id {
-                    window::enable_mouse_passthrough(id)
-                } else {
-                    Task::none()
-                }
-            }
-            Message::Tick(now) => {
-                let dt = (now - self.last_tick).as_secs_f32();
-                self.last_tick = now;
+    pub(crate) fn new(config: Config) -> Self {
+        let char_size = config.character.size;
+        let physics = PhysicsMode::from_str(&config.behavior.physics);
 
-                // Update walk position
-                let state = self.state_manager.state();
-                self.walk.update(dt, state);
+        let walk = WalkState::new(
+            config.general.screen_width,
+            config.general.screen_height,
+            char_size,
+            config.behavior.walk_speed,
+            physics,
+            config.behavior.idle_pause_chance,
+        );
 
-                // Update animation frame
-                self.theme_engine.tick(state);
+        let theme_engine = ThemeEngine::new(&config.theme_dir());
 
-                // Update bubble timer
-                if let Some(ref mut bubble) = self.bubble {
-                    bubble.remaining -= dt;
-                    if bubble.remaining <= 0.0 {
-                        self.bubble = None;
-                        self.bubble_cache.clear();
-                    }
-                }
+        YuiApp {
+            config,
+            state_manager: StateManager::new(),
+            walk,
+            theme_engine,
+            bubble: None,
+            bubble_cache: Cache::new(),
+            last_tick: Instant::now(),
+            window_id: None,
+        }
+    }
 
-                // Move the window to follow the character
-                if let Some(id) = self.window_id {
-                    let window_x = self.walk.x - WINDOW_PADDING;
-                    let window_y = self.walk.y - BUBBLE_HEIGHT;
-                    window::move_to(
-                        id,
-                        Point::new(window_x.max(0.0), window_y.max(0.0)),
-                    )
-                } else {
-                    Task::none()
-                }
-            }
-            Message::IpcEvent(event) => {
-                self.handle_ipc_event(event);
-                Task::none()
+    pub(crate) fn tick_common(&mut self, now: Instant) {
+        let dt = (now - self.last_tick).as_secs_f32();
+        self.last_tick = now;
+
+        let state = self.state_manager.state();
+        self.walk.update(dt, state);
+        self.theme_engine.tick(state);
+
+        if let Some(ref mut bubble) = self.bubble {
+            bubble.remaining -= dt;
+            if bubble.remaining <= 0.0 {
+                self.bubble = None;
+                self.bubble_cache.clear();
             }
         }
     }
 
-    fn handle_ipc_event(&mut self, event: IpcEvent) {
+    pub(crate) fn handle_ipc_event(&mut self, event: IpcEvent) {
         match event.event.as_str() {
             "agent_start" => {
                 if let Some(agent) = &event.agent {
@@ -202,7 +140,7 @@ impl YuiApp {
         }
     }
 
-    fn show_bubble(&mut self, message: &str) {
+    pub(crate) fn show_bubble(&mut self, message: &str) {
         if !self.config.notification.show_bubbles {
             return;
         }
@@ -213,70 +151,66 @@ impl YuiApp {
         self.bubble_cache.clear();
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    pub(crate) fn character_element<M: 'static>(&self) -> Element<'_, M> {
         let char_size = self.config.character.size;
-        let window_width = char_size + WINDOW_PADDING * 2.0;
+        if let Some(handle) = self.theme_engine.image_handle(self.state_manager.state()) {
+            let mut img = image(handle).width(char_size).height(char_size);
+            if let Some(crop) = self.theme_engine.sprite_crop(self.state_manager.state()) {
+                img = img.crop(crop);
+            }
+            img.into()
+        } else {
+            canvas_widget(PlaceholderCharacter {
+                state: self.state_manager.state(),
+                size: char_size,
+            })
+            .width(char_size)
+            .height(char_size)
+            .into()
+        }
+    }
 
-        // Character: either themed image or placeholder
-        let character: Element<'_, Message> =
-            if let Some(handle) = self.theme_engine.image_handle(self.state_manager.state()) {
-                let mut img = image(handle).width(char_size).height(char_size);
-                if let Some(crop) = self.theme_engine.sprite_crop(self.state_manager.state()) {
-                    img = img.crop(crop);
-                }
-                img.into()
-            } else {
-                canvas_widget(PlaceholderCharacter {
-                    state: self.state_manager.state(),
-                    size: char_size,
-                })
-                .width(char_size)
-                .height(char_size)
-                .into()
-            };
-
-        let mut content = column![];
-
-        // Speech bubble
+    pub(crate) fn bubble_element<M: 'static>(&self, width: f32) -> Element<'_, M> {
         if let Some(ref bubble) = self.bubble {
-            let bubble_widget = canvas_widget(SpeechBubble {
+            canvas_widget(SpeechBubble {
                 message: bubble.message.clone(),
                 cache: &self.bubble_cache,
             })
-            .width(window_width)
-            .height(BUBBLE_HEIGHT);
-            content = content.push(bubble_widget);
+            .width(width)
+            .height(BUBBLE_HEIGHT)
+            .into()
         } else {
-            content = content.push(iced::widget::Space::new().width(window_width).height(BUBBLE_HEIGHT));
+            Space::new().width(width).height(BUBBLE_HEIGHT).into()
         }
-
-        // Character centered
-        content = content.push(container(character).width(window_width).center_x(window_width));
-
-        container(content).into()
     }
 
-    fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![];
-
-        // Animation tick
-        subs.push(time::every(Duration::from_millis(TICK_MS)).map(Message::Tick));
-
-        // IPC server
+    pub(crate) fn raw_subscriptions(&self) -> (Subscription<Instant>, Subscription<IpcEvent>) {
+        let tick = time::every(Duration::from_millis(TICK_MS));
         let socket_path = self.config.ipc.socket_path();
-        subs.push(crate::ipc::server::subscription(socket_path).map(Message::IpcEvent));
-
-        Subscription::batch(subs)
+        let ipc = crate::ipc::server::subscription(socket_path);
+        (tick, ipc)
     }
 }
 
-// Placeholder character renderer (colored circle with state label)
+pub(crate) fn app_theme(_app: &YuiApp) -> Theme {
+    Theme::Dark
+}
+
+pub(crate) fn app_style(_app: &YuiApp, _theme: &Theme) -> iced::theme::Style {
+    iced::theme::Style {
+        background_color: Color::TRANSPARENT,
+        text_color: Color::WHITE,
+    }
+}
+
+// Canvas programs generic over Message type
+
 struct PlaceholderCharacter {
     state: AgentState,
     size: f32,
 }
 
-impl canvas::Program<Message> for PlaceholderCharacter {
+impl<M> canvas::Program<M> for PlaceholderCharacter {
     type State = ();
 
     fn draw(
@@ -329,7 +263,7 @@ struct SpeechBubble<'a> {
     cache: &'a Cache,
 }
 
-impl<'a> canvas::Program<Message> for SpeechBubble<'a> {
+impl<'a, M> canvas::Program<M> for SpeechBubble<'a> {
     type State = ();
 
     fn draw(
